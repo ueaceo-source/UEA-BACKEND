@@ -80,7 +80,9 @@ async function windowSettings() {
   let windows = labels.map(parseWindow).filter(Boolean).sort((a, b) => a.start - b.start);
   if (!windows.length) windows = DEFAULT_WINDOWS.map(parseWindow);
   const capacity = Math.max(1, Math.round(Number(cfg.jobs_per_window) || 0) || CAPACITY);
-  winCache = { at: Date.now(), data: { windows, capacity } };
+  // Time blocked from the service desk (Calendar → Block time).
+  const blocks = (Array.isArray(cfg.blocked_slots) ? cfg.blocked_slots : []).filter(b => b && /^\d{4}-\d{2}-\d{2}$/.test(b.date));
+  winCache = { at: Date.now(), data: { windows, capacity, blocks } };
   return winCache.data;
 }
 function windowsForDate(iso, windows) {
@@ -110,6 +112,18 @@ async function windowUsage(windows, fromDate, toDate) {
   });
   return usage;
 }
+
+// Blocked windows count as full, so the website won't offer them.
+function applyBlocks(usage, windows, capacity, blocks) {
+  (blocks || []).forEach(b => {
+    const labels = b.all_day ? windows.map(w => w.label) : (b.windows || []);
+    const d = usage[b.date] || (usage[b.date] = {});
+    labels.forEach(l => { d[l] = Math.max(d[l] || 0, capacity); });
+  });
+  return usage;
+}
+// The service desk calls this after blocking or unblocking time so the website updates right away.
+global.__ueaSlotsBust = () => { winCache.at = 0; cache.at = 0; };
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 function nowInTZ() {
@@ -200,9 +214,9 @@ router.get('/health', h(async (req, res) => {
 router.get('/windows', h(async (req, res) => {
   requireDb();
   res.set('Cache-Control', 'no-store');
-  const { windows, capacity } = await windowSettings();
+  const { windows, capacity, blocks } = await windowSettings();
   const today = nowInTZ().date;
-  const usage = await windowUsage(windows, today, addDays(today, DAYS_AHEAD));
+  const usage = applyBlocks(await windowUsage(windows, today, addDays(today, DAYS_AHEAD)), windows, capacity, blocks);
   res.json({ windows, capacity, usage, weekday_start: WEEKDAY_START_MIN, lead_minutes: LEAD_MINUTES, days_ahead: DAYS_AHEAD, max_span: MAX_SPAN });
 }));
 
@@ -265,7 +279,7 @@ function holdRpc(args) {
 
 // Reserve a window, plus the windows right after it when the job runs long.
 async function holdWindows(req, res, b, date, label, name, phone) {
-  const { windows, capacity } = await windowSettings();
+  const { windows, capacity, blocks } = await windowSettings();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpErr(400, 'Pick a date.');
   const now = nowInTZ();
   if (date < now.date || date > addDays(now.date, DAYS_AHEAD)) throw httpErr(400, 'That date can’t be booked online. Pick another date.');
@@ -281,7 +295,7 @@ async function holdWindows(req, res, b, date, label, name, phone) {
   const span = Math.min(MAX_SPAN, Math.max(1, parseInt(b.span, 10) || 1));
   const run = [first];
   for (let k = 1; k < span && day[idx + k] && day[idx + k].start === run[run.length - 1].end; k++) run.push(day[idx + k]);
-  const usage = (await windowUsage(windows, date, date))[date] || {};
+  const usage = applyBlocks(await windowUsage(windows, date, date), windows, capacity, blocks.filter(x => x.date === date))[date] || {};
   if (run.some(w => (usage[w.label] || 0) >= capacity)) throw httpErr(409, 'Someone just booked that window. Please pick another.');
 
   const token = crypto.randomBytes(24).toString('hex'), got = [];
